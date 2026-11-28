@@ -30,6 +30,8 @@ trait HasBulkActions
 
     public ?string $mountedTableBulkAction = null;
 
+    protected ?string $originalMountedTableBulkAction = null;
+
     /**
      * @var array<string, mixed> | null
      */
@@ -44,11 +46,24 @@ trait HasBulkActions
 
     protected function configureTableBulkAction(BulkAction $action): void {}
 
+    public function hydrateHasBulkActions(): void
+    {
+        $this->originalMountedTableBulkAction = $this->mountedTableBulkAction;
+    }
+
     /**
      * @param  array<string, mixed>  $arguments
      */
     public function callMountedTableBulkAction(array $arguments = []): mixed
     {
+        if ($this->mountedTableBulkAction !== $this->originalMountedTableBulkAction) {
+            unset($this->cachedForms['mountedTableBulkActionForm']);
+
+            $this->unmountTableBulkAction();
+
+            return null;
+        }
+
         $this->cachedSelectedTableRecords = null;
 
         $action = $this->getMountedTableBulkAction();
@@ -57,85 +72,94 @@ trait HasBulkActions
             return null;
         }
 
-        if ($action->isDisabled()) {
-            return null;
-        }
-
-        $action->mergeArguments($arguments);
-
-        $form = $this->getMountedTableBulkActionForm(mountedBulkAction: $action);
-
-        $result = null;
-
-        $originallyMountedAction = $this->mountedTableBulkAction;
+        $originalArguments = $action->hasArguments() ? $action->getArguments() : null;
 
         try {
-            $action->beginDatabaseTransaction();
+            $action->mergeArguments($arguments);
 
-            if ($this->mountedTableBulkActionHasForm(mountedBulkAction: $action)) {
-                $action->callBeforeFormValidated();
+            if ($action->isDisabled()) {
+                return null;
+            }
 
-                $form->getState(afterValidate: function (array $state) use ($action) {
-                    $action->callAfterFormValidated();
+            $form = $this->getMountedTableBulkActionForm(mountedBulkAction: $action);
 
-                    $action->formData($state);
+            $result = null;
 
+            $originallyMountedAction = $this->mountedTableBulkAction;
+
+            try {
+                $action->beginDatabaseTransaction();
+
+                if ($this->mountedTableBulkActionHasForm(mountedBulkAction: $action)) {
+                    $action->callBeforeFormValidated();
+
+                    $form->getState(afterValidate: function (array $state) use ($action) {
+                        $action->callAfterFormValidated();
+
+                        $action->formData($state);
+
+                        $action->callBefore();
+                    });
+                } else {
                     $action->callBefore();
-                });
-            } else {
-                $action->callBefore();
+                }
+
+                $result = $action->call([
+                    'form' => $form,
+                ]);
+
+                $result = $action->callAfter() ?? $result;
+            } catch (Halt $exception) {
+                $exception->shouldRollbackDatabaseTransaction() ?
+                    $action->rollBackDatabaseTransaction() :
+                    $action->commitDatabaseTransaction();
+
+                return null;
+            } catch (Cancel $exception) {
+                $exception->shouldRollbackDatabaseTransaction() ?
+                    $action->rollBackDatabaseTransaction() :
+                    $action->commitDatabaseTransaction();
+            } catch (ValidationException $exception) {
+                $action->rollBackDatabaseTransaction();
+
+                if (! $this->mountedTableBulkActionShouldOpenModal(mountedBulkAction: $action)) {
+                    $action->resetArguments();
+                    $action->resetFormData();
+
+                    $this->unmountTableBulkAction();
+                }
+
+                throw $exception;
+            } catch (Throwable $exception) {
+                $action->rollBackDatabaseTransaction();
+
+                throw $exception;
             }
 
-            $result = $action->call([
-                'form' => $form,
-            ]);
+            $action->commitDatabaseTransaction();
 
-            $result = $action->callAfter() ?? $result;
-        } catch (Halt $exception) {
-            $exception->shouldRollbackDatabaseTransaction() ?
-                $action->rollBackDatabaseTransaction() :
-                $action->commitDatabaseTransaction();
-
-            return null;
-        } catch (Cancel $exception) {
-            $exception->shouldRollbackDatabaseTransaction() ?
-                $action->rollBackDatabaseTransaction() :
-                $action->commitDatabaseTransaction();
-        } catch (ValidationException $exception) {
-            $action->rollBackDatabaseTransaction();
-
-            if (! $this->mountedTableBulkActionShouldOpenModal(mountedBulkAction: $action)) {
-                $action->resetArguments();
-                $action->resetFormData();
-
-                $this->unmountTableBulkAction();
+            if (store($this)->has('redirect')) {
+                return $result;
             }
 
-            throw $exception;
-        } catch (Throwable $exception) {
-            $action->rollBackDatabaseTransaction();
+            $action->resetArguments();
+            $action->resetFormData();
 
-            throw $exception;
-        }
+            // If the action was replaced while it was being called,
+            // we don't want to unmount it.
+            if ($originallyMountedAction !== $this->mountedTableBulkAction) {
+                return null;
+            }
 
-        $action->commitDatabaseTransaction();
+            $this->unmountTableBulkAction();
 
-        if (store($this)->has('redirect')) {
             return $result;
+        } finally {
+            // Keep temporary call arguments out of subsequent availability checks.
+            if ($action->hasArguments()) {
+                $action->arguments($originalArguments);
+            }
         }
-
-        $action->resetArguments();
-        $action->resetFormData();
-
-        // If the action was replaced while it was being called,
-        // we don't want to unmount it.
-        if ($originallyMountedAction !== $this->mountedTableBulkAction) {
-            return null;
-        }
-
-        $this->unmountTableBulkAction();
-
-        return $result;
     }
 
     /**
@@ -202,6 +226,8 @@ trait HasBulkActions
             'mountedTableBulkActionForm',
             fn () => $this->getMountedTableBulkActionForm($mountedBulkAction),
         );
+
+        $this->originalMountedTableBulkAction = $this->mountedTableBulkAction;
     }
 
     /**
@@ -385,9 +411,27 @@ trait HasBulkActions
                 $this->filterTableQuery($query);
             }
 
-            return $this->cachedSelectedTableRecords = $shouldFetchSelectedRecords ?
-                $query->get() :
-                $query->pluck($query->getModel()->getQualifiedKeyName());
+            if (! $shouldFetchSelectedRecords) {
+                return $this->cachedSelectedTableRecords = $query->pluck($query->getModel()->getQualifiedKeyName());
+            }
+
+            $records = $query->get();
+            $relationship = $table->getRelationship();
+
+            if ($relationship instanceof BelongsToMany) {
+                foreach ($records as $record) {
+                    $pivotAccessor = $relationship->getPivotAccessor();
+                    $pivot = $record->relationLoaded($pivotAccessor) ? $record->getRelation($pivotAccessor) : $relationship->newPivot();
+                    $hiddenPivotAttributes = $pivot->getHidden();
+
+                    $record->makeHidden([
+                        ...$hiddenPivotAttributes,
+                        ...array_map(static fn (string $attribute): string => "pivot_{$attribute}", $hiddenPivotAttributes),
+                    ]);
+                }
+            }
+
+            return $this->cachedSelectedTableRecords = $records;
         }
 
         /** @var BelongsToMany $relationship */

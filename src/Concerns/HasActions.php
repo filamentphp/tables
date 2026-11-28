@@ -26,6 +26,11 @@ trait HasActions
     public ?array $mountedTableActions = [];
 
     /**
+     * @var array<string> | null
+     */
+    protected ?array $originalMountedTableActions = [];
+
+    /**
      * @var array<string, array<string, mixed>> | null
      */
     public ?array $mountedTableActionsData = [];
@@ -40,9 +45,13 @@ trait HasActions
      */
     public $mountedTableActionRecord = null;
 
+    protected int | string | null $originalMountedTableActionRecord = null;
+
     protected ?Model $cachedMountedTableActionRecord = null;
 
     protected int | string | null $cachedMountedTableActionRecordKey = null;
+
+    protected bool $isMountingTableAction = false;
 
     /**
      * @var mixed
@@ -64,12 +73,41 @@ trait HasActions
 
     protected function configureTableAction(Action $action): void {}
 
+    public function hydrateHasActions(): void
+    {
+        // Preserve the snapshot identity before Livewire applies client updates.
+        $this->originalMountedTableActions = $this->mountedTableActions;
+        $this->originalMountedTableActionRecord = $this->mountedTableActionRecord;
+    }
+
     /**
      * @param  array<string, mixed>  $arguments
      */
     public function callMountedTableAction(array $arguments = []): mixed
     {
+        if (
+            ($this->mountedTableActions !== $this->originalMountedTableActions) ||
+            (
+                ($this->mountedTableActionRecord !== $this->originalMountedTableActionRecord) &&
+                (
+                    ((! is_int($this->mountedTableActionRecord)) && (! is_string($this->mountedTableActionRecord))) ||
+                    ($this->originalMountedTableActionRecord === null) ||
+                    ((string) $this->mountedTableActionRecord !== (string) $this->originalMountedTableActionRecord)
+                )
+            )
+        ) {
+            unset($this->cachedForms['mountedTableActionForm']);
+
+            $this->resetMountedTableActionProperties();
+            $this->mountedTableActionRecord(null);
+            $this->closeTableActionModal();
+
+            return null;
+        }
+
         $this->cachedSelectedTableRecords = null;
+        $this->cachedMountedTableActionRecord = null;
+        $this->cachedMountedTableActionRecordKey = null;
 
         $action = $this->getMountedTableAction();
 
@@ -81,85 +119,94 @@ trait HasActions
             return null;
         }
 
-        if ($action->isDisabled()) {
-            return null;
-        }
-
-        $action->mergeArguments($arguments);
-
-        $form = $this->getMountedTableActionForm(mountedAction: $action);
-
-        $result = null;
-
-        $originallyMountedActions = $this->mountedTableActions;
+        $originalArguments = $action->hasArguments() ? $action->getArguments() : null;
 
         try {
-            $action->beginDatabaseTransaction();
+            $action->mergeArguments($arguments);
 
-            if ($this->mountedTableActionHasForm(mountedAction: $action)) {
-                $action->callBeforeFormValidated();
+            if ($action->isDisabled()) {
+                return null;
+            }
 
-                $form->getState(afterValidate: function (array $state) use ($action) {
-                    $action->callAfterFormValidated();
+            $form = $this->getMountedTableActionForm(mountedAction: $action);
 
-                    $action->formData($state);
+            $result = null;
 
+            $originallyMountedActions = $this->mountedTableActions;
+
+            try {
+                $action->beginDatabaseTransaction();
+
+                if ($this->mountedTableActionHasForm(mountedAction: $action)) {
+                    $action->callBeforeFormValidated();
+
+                    $form->getState(afterValidate: function (array $state) use ($action) {
+                        $action->callAfterFormValidated();
+
+                        $action->formData($state);
+
+                        $action->callBefore();
+                    });
+                } else {
                     $action->callBefore();
-                });
-            } else {
-                $action->callBefore();
+                }
+
+                $result = $action->call([
+                    'form' => $form,
+                ]);
+
+                $result = $action->callAfter() ?? $result;
+            } catch (Halt $exception) {
+                $exception->shouldRollbackDatabaseTransaction() ?
+                    $action->rollBackDatabaseTransaction() :
+                    $action->commitDatabaseTransaction();
+
+                return null;
+            } catch (Cancel $exception) {
+                $exception->shouldRollbackDatabaseTransaction() ?
+                    $action->rollBackDatabaseTransaction() :
+                    $action->commitDatabaseTransaction();
+            } catch (ValidationException $exception) {
+                $action->rollBackDatabaseTransaction();
+
+                if (! $this->mountedTableActionShouldOpenModal(mountedAction: $action)) {
+                    $action->resetArguments();
+                    $action->resetFormData();
+
+                    $this->unmountTableAction();
+                }
+
+                throw $exception;
+            } catch (Throwable $exception) {
+                $action->rollBackDatabaseTransaction();
+
+                throw $exception;
             }
 
-            $result = $action->call([
-                'form' => $form,
-            ]);
+            $action->commitDatabaseTransaction();
 
-            $result = $action->callAfter() ?? $result;
-        } catch (Halt $exception) {
-            $exception->shouldRollbackDatabaseTransaction() ?
-                $action->rollBackDatabaseTransaction() :
-                $action->commitDatabaseTransaction();
-
-            return null;
-        } catch (Cancel $exception) {
-            $exception->shouldRollbackDatabaseTransaction() ?
-                $action->rollBackDatabaseTransaction() :
-                $action->commitDatabaseTransaction();
-        } catch (ValidationException $exception) {
-            $action->rollBackDatabaseTransaction();
-
-            if (! $this->mountedTableActionShouldOpenModal(mountedAction: $action)) {
-                $action->resetArguments();
-                $action->resetFormData();
-
-                $this->unmountTableAction();
+            if (store($this)->has('redirect')) {
+                return $result;
             }
 
-            throw $exception;
-        } catch (Throwable $exception) {
-            $action->rollBackDatabaseTransaction();
+            $action->resetArguments();
+            $action->resetFormData();
 
-            throw $exception;
-        }
+            // If the action was replaced while it was being called,
+            // we don't want to unmount it.
+            if ($originallyMountedActions !== $this->mountedTableActions) {
+                return null;
+            }
 
-        $action->commitDatabaseTransaction();
+            $this->unmountTableAction();
 
-        if (store($this)->has('redirect')) {
             return $result;
+        } finally {
+            // Keep temporary call arguments out of subsequent availability checks.
+            if ($action->hasArguments()) {
+                $action->arguments($originalArguments);
+            }
         }
-
-        $action->resetArguments();
-        $action->resetFormData();
-
-        // If the action was replaced while it was being called,
-        // we don't want to unmount it.
-        if ($originallyMountedActions !== $this->mountedTableActions) {
-            return null;
-        }
-
-        $this->unmountTableAction();
-
-        return $result;
     }
 
     public function mountedTableActionRecord(int | string | null $record): void
@@ -180,9 +227,16 @@ trait HasActions
 
         if (count($this->mountedTableActions) === 1) {
             $this->mountedTableActionRecord($record);
+            $this->originalMountedTableActionRecord = $record;
         }
 
-        $action = $this->getMountedTableAction();
+        $this->isMountingTableAction = true;
+
+        try {
+            $action = $this->getMountedTableAction();
+        } finally {
+            $this->isMountingTableAction = false;
+        }
 
         if (! $action) {
             $this->unmountTableAction();
@@ -260,11 +314,29 @@ trait HasActions
 
     public function getMountedTableAction(): ?Action
     {
-        if (! count($this->mountedTableActions ?? [])) {
-            return null;
+        $action = null;
+
+        for ($actionNestingIndex = 0; $actionNestingIndex < count($this->mountedTableActions ?? []); $actionNestingIndex++) {
+            $action = $this->getTable()->getAction(array_slice($this->mountedTableActions, 0, $actionNestingIndex + 1));
+
+            if ((! $action) || $action->isDisabled()) {
+                unset($this->cachedForms['mountedTableActionForm']);
+
+                if ((! $this->isMountingTableAction) || ($actionNestingIndex < (count($this->mountedTableActions) - 1))) {
+                    $this->resetMountedTableActionProperties();
+                    $this->mountedTableActionRecord(null);
+                    $this->closeTableActionModal();
+                }
+
+                return null;
+            }
         }
 
-        return $this->getTable()->getAction($this->mountedTableActions);
+        if (! $action) {
+            unset($this->cachedForms['mountedTableActionForm']);
+        }
+
+        return $action;
     }
 
     public function getMountedTableActionForm(?Action $mountedAction = null): ?Form
@@ -324,7 +396,8 @@ trait HasActions
 
     public function unmountTableAction(bool $shouldCancelParentActions = true, bool $shouldCloseModal = true): void
     {
-        $action = $this->getMountedTableAction();
+        // Resolve without availability checks, as the action may have disabled itself while running.
+        $action = count($this->mountedTableActions ?? []) ? $this->getTable()->getAction($this->mountedTableActions) : null;
 
         if (! ($shouldCancelParentActions && $action)) {
             $this->popMountedTableAction();
@@ -377,6 +450,8 @@ trait HasActions
             'mountedTableActionForm',
             fn () => $this->getMountedTableActionForm($mountedAction),
         );
+
+        $this->originalMountedTableActions = $this->mountedTableActions;
     }
 
     protected function closeTableActionModal(): void
