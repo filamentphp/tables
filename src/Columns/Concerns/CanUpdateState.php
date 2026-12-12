@@ -133,7 +133,7 @@ trait CanUpdateState
 
         $this->callBeforeStateUpdated($state, $relatedRecord);
 
-        if ($this->updateStateUsing !== null) {
+        if ($this->updateStateUsing instanceof Closure) {
             try {
                 return $this->evaluate($this->updateStateUsing, [
                     'state' => $state,
@@ -185,7 +185,7 @@ trait CanUpdateState
         $recordToUpdate->setAttribute((string) str($columnName)->replace('.', '->'), $state);
 
         if (
-            $pivotRelationship &&
+            $pivotRelationship instanceof BelongsToMany &&
             ($pivotRelationship->getPivotClass() === Pivot::class) &&
             (! in_array($recordToUpdate->getKeyName(), $pivotRelationship->getPivotColumns(), true))
         ) {

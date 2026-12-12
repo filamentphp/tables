@@ -236,7 +236,7 @@ trait HasBulkActions
 
         $records = $this->getTable()->selectsCurrentPageOnly() ?
             $this->getTableRecords()->filter(
-                fn (Model $record) => $tableGrouping->getStringKey($record) === $group,
+                fn (Model $record): bool => $tableGrouping->getStringKey($record) === $group,
             ) :
             $this->hydratePivotRelationForTableRecords($query->get());
 
@@ -325,7 +325,7 @@ trait HasBulkActions
 
             if ($table->checksIfRecordIsSelectable()) {
                 $resolvedSelectedRecords = $resolvedSelectedRecords->filter(
-                    fn (Model | array $record): bool => $table->isRecordSelectable($record)
+                    fn (Model | array $record): bool => $table->isRecordSelectable($record),
                 );
             }
 
@@ -383,7 +383,7 @@ trait HasBulkActions
 
         if ($table->checksIfRecordIsSelectable()) {
             $resolvedSelectedRecords = $resolvedSelectedRecords->filter(
-                fn (Model | array $record): bool => $table->isRecordSelectableUsingCallback($record)
+                fn (Model | array $record): bool => $table->isRecordSelectableUsingCallback($record),
             );
         }
 
