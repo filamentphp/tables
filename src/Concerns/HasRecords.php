@@ -92,6 +92,11 @@ trait HasRecords
 
         $this->applyFiltersToTableQuery($query);
         $this->applySearchToTableQuery($query);
+
+        foreach ($this->getTable()->getVisibleColumns() as $column) {
+            $column->applyRelationshipAggregates($query);
+        }
+
         $this->applySortingToTableQuery($query);
 
         return $query;
@@ -246,7 +251,6 @@ trait HasRecords
             return $query->find($key);
         }
 
-        /** @var BelongsToMany $relationship */
         $relationship = $this->getTable()->getRelationship();
 
         $pivotClass = $relationship->getPivotClass();
